@@ -36,15 +36,19 @@
 
 (defun make-socket-transport (host port &key (timeout 30))
   "Open a TCP connection to HOST:PORT and wrap it as a TRANSPORT.
-HOST may be a name or a dotted-quad string. TIMEOUT is the per-recv timeout in
-seconds."
-  (let* ((socket (make-instance 'sb-bsd-sockets:inet-socket
-                                :type :stream :protocol :tcp))
-         (address (progn (note-progress :resolving host) (%resolve host))))
+HOST may be a name or a dotted-quad string. TIMEOUT, in seconds, bounds the connect
+and each recv."
+  (let* ((address (progn (note-progress :resolving host) (%resolve host)))
+         (socket nil))
     (handler-case
         (progn
           (note-progress :connecting host)
-          (sb-bsd-sockets:socket-connect socket address port)
+          ;; BOUNDED, by cl-transport's TCP-CONNECT (a non-blocking connect).  A plain
+          ;; SOCKET-CONNECT waits as long as the kernel does: behind a firewall that holds the
+          ;; SYN -- a per-application one, asking -- that was forever, and the receive timeout
+          ;; below never got a turn, so a caller's :TIMEOUT promised what it could not keep.
+          (setf socket (cl-transport.sockets:tcp-socket-sock
+                        (cl-transport.sockets:tcp-connect address port :timeout-secs timeout)))
           (let ((fd (sb-bsd-sockets:socket-file-descriptor socket)))
             (%make-transport
              :fd fd

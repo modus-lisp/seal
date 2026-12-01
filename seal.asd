@@ -10,7 +10,7 @@ no cl+ssl; platform dependency is SBCL's own sb-bsd-sockets."
   :version "0.0.1"
   :author "ynniv"
   :license "MIT"
-  :depends-on ("sb-bsd-sockets" "natrium")
+  :depends-on ("sb-bsd-sockets" "natrium" "cl-transport/sockets")
   :serial t
   :components
   ((:module "src"
@@ -83,6 +83,7 @@ Separate from :seal for the same reason :seal/http is."
      (:file "trust-store")
      (:file "tls12")
      (:file "live")
+     (:file "connect-timeout")
      (:file "self-test"))))
   :perform (asdf:test-op (o c)
              (declare (ignore o c))

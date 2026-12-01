@@ -18,7 +18,7 @@ jobs:
       # line here.
       - name: Sibling checkouts
         run: |
-          for repo in natrium; do
+          for repo in natrium cl-transport; do
             git clone --depth 1 -q https://github.com/modus-lisp/$repo.git "$repo"
           done
 

@@ -22,13 +22,14 @@ failure so ASDF:TEST-SYSTEM reports it."
              (error (e)
                (format t "~%TLS 1.2 check errored: ~a~%" e)
                1)))
+         (connect-failures (run-connect-timeout))
          (live-failures
            (handler-case (run-live :hosts '("example.com"))
              (error (e)
                (format t "~%live fetch errored: ~a~%" e)
                1))))
-    (format t "~%======== self-test: ~d crypto, ~d negative, ~d tls1.2, ~d live failure(s) ========~%"
-            crypto-failures negative-failures tls12-failures live-failures)
-    (when (plusp (+ crypto-failures negative-failures tls12-failures live-failures))
+    (format t "~%======== self-test: ~d crypto, ~d negative, ~d tls1.2, ~d connect, ~d live failure(s) ========~%"
+            crypto-failures negative-failures tls12-failures connect-failures live-failures)
+    (when (plusp (+ crypto-failures negative-failures tls12-failures connect-failures live-failures))
       (error "seal self-test failed"))
     t))

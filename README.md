@@ -204,15 +204,25 @@ a non-cryptographic PRNG.
 
 ## Tests
 
-```lisp
-(asdf:test-system :seal)          ; crypto vectors + negative cert tests + one live handshake
+```sh
+bin/test        # offline, a few seconds
+# seal: every test passed
 ```
 
-or from a shell:
+`bin/test` runs `(asdf:test-system :seal)`: the crypto vectors, HPKE and EHBP, the
+negative certificate suite, the trust-store wiring, TLS 1.2 against a local `openssl`
+(skipped, loudly, where there is none) and the connect timeout. It exits 0 only if every
+check passed. It is a Lisp file that runs on `$LISP` (default `sbcl`): `LISP=modus bin/test`.
+It finds natrium and cl-transport checked out beside this repo.
+
+The live interop check handshakes with real HTTPS hosts, so it needs the network and is
+run by hand:
 
 ```sh
-sbcl --script inspect/run.lisp    ; all vectors + negative cert suite + all live hosts; non-zero exit on failure
+$LISP --script inspect/run.lisp    # everything above + every live host; non-zero exit on failure
 ```
+
+In an image, `(seal::run-self-test :live t)` is the offline suite plus one live handshake.
 
 ## License
 

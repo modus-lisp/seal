@@ -6,6 +6,11 @@ on: [push, pull_request]
 jobs:
   gates:
     runs-on: ubuntu-latest
+    # A hang is a failure, not a 6-hour run.
+    timeout-minutes: 15
+    # The Lisp every step and every bin/ command runs on.
+    env:
+      LISP: sbcl
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,11 +29,14 @@ jobs:
 
       - name: Install SBCL
         run: sudo apt-get update -qq && sudo apt-get install -y -qq sbcl
+
+      # NO QUICKLISP STEP: nothing in the transitive set depends on a third-party
+      # library (sb-bsd-sockets is an SBCL contrib), so there is nothing to install.
+      # If an .asd gains one, add the step back as cl-nostr's gates.yml has it
+      # (installed with retries) and list the library there.
+
+      # Offline: the live-host interop check (inspect/run.lisp) needs the network and
+      # is run by hand.  TLS 1.2 serves against the runner's openssl on loopback.
       - name: Tests
         working-directory: seal
-        # The registry root has to be ABSOLUTE — ASDF rejects (:tree #p"../") with
-        # "Expected an absolute pathname" — and github.workspace is the directory that
-        # holds both this checkout and its siblings.
-        env:
-          CL_SOURCE_REGISTRY: '(:source-registry (:tree "${{ github.workspace }}/") (:exclude "vendor") (:exclude "deps") :inherit-configuration)'
-        run: sbcl --non-interactive --eval '(require :asdf)' --eval '(asdf:test-system "seal")'
+        run: bin/test

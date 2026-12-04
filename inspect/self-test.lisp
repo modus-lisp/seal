@@ -9,7 +9,8 @@
 
 (defun run-self-test (&key live)
   "Run the crypto vectors, HPKE and EHBP, the negative certificate suite, the trust-store
-wiring, TLS 1.2 against a local openssl, and the connect timeout; with LIVE, one live
+wiring, TLS 1.2 and TLS 1.3's HelloRetryRequest against a local openssl, and the
+connect timeout; with LIVE, one live
 handshake too.  Signals an error on any failure so ASDF:TEST-SYSTEM reports it (test-op
 ignores what PERFORM returns)."
   (let* ((crypto-failures (+ (run-vectors)
@@ -24,6 +25,12 @@ ignores what PERFORM returns)."
              (error (e)
                (format t "~%TLS 1.2 check errored: ~a~%" e)
                1)))
+         (tls12-failures
+           (+ tls12-failures
+              (handler-case (run-tls13-hrr)
+                (error (e)
+                  (format t "~%TLS 1.3 HelloRetryRequest check errored: ~a~%" e)
+                  1))))
          (connect-failures (run-connect-timeout))
          (live-failures
            (if (not live)
@@ -32,7 +39,7 @@ ignores what PERFORM returns)."
                  (error (e)
                    (format t "~%live fetch errored: ~a~%" e)
                    1)))))
-    (format t "~%======== self-test: ~d crypto, ~d negative, ~d tls1.2, ~d connect, ~:[live not run~;~:*~d live failure(s)~] ========~%"
+    (format t "~%======== self-test: ~d crypto, ~d negative, ~d tls1.2/hrr, ~d connect, ~:[live not run~;~:*~d live failure(s)~] ========~%"
             crypto-failures negative-failures tls12-failures connect-failures
             (and live live-failures))
     (when (plusp (+ crypto-failures negative-failures tls12-failures connect-failures live-failures))

@@ -82,6 +82,7 @@ Separate from :seal for the same reason :seal/http is."
      (:file "negatives")
      (:file "trust-store")
      (:file "tls12")
+     (:file "tls13-hrr")
      (:file "live")
      (:file "connect-timeout")
      (:file "self-test"))))

@@ -37,6 +37,7 @@
 (defconstant +ext-supported-versions+ 43)
 (defconstant +ext-psk-key-exchange-modes+ 45)
 (defconstant +ext-key-share+ 51)
+(defconstant +ext-cookie+ 44)
 
 (defconstant +cs-aes-128-gcm-sha256+ #x1301)
 (defconstant +cs-aes-256-gcm-sha384+ #x1302)
@@ -49,6 +50,15 @@
 (defconstant +cs-ecdhe-ecdsa-chacha20-poly1305-sha256+ #xCCA9)
 
 (defconstant +group-x25519+ 29)
+(defconstant +group-secp256r1+ 23)
+(defconstant +group-secp384r1+ 24)
+
+;; A ServerHello with this random is a HelloRetryRequest: SHA-256("HelloRetryRequest")
+;; (RFC 8446 §4.1.3).
+(defparameter +hrr-random+
+  (coerce #(#xcf #x21 #xad #x74 #xe5 #x9a #x61 #x11 #xbe #x1d #x8c #x02 #x1e #x65 #xb8 #x91
+            #xc2 #xa2 #x11 #x16 #x7a #xbb #x8c #x5e #x07 #x9e #x09 #xe2 #xc8 #xa8 #x33 #x9c)
+          '(simple-array (unsigned-byte 8) (*))))
 (defconstant +version-12+ #x0303)
 (defconstant +version-13+ #x0304)
 
@@ -97,7 +107,13 @@
   ;; the record-layer keys/fixed-IVs derived from the key_block.
   version
   (t12-ems nil)
-  t12-client-key t12-server-key t12-client-iv t12-server-iv)
+  t12-client-key t12-server-key t12-client-iv t12-server-iv
+  ;; the group of our TLS 1.3 key_share: x25519, or the NIST curve a HelloRetryRequest
+  ;; asked for (then CLIENT-PRIVATE-KEY is that curve's scalar).  HRR-GROUP and
+  ;; HRR-COOKIE are what the HelloRetryRequest said; SESSION-ID is kept because the
+  ;; second ClientHello must repeat the first one's.
+  (share-group +group-x25519+)
+  hrr-group hrr-cookie session-id)
 
 (defun tls-connection-cipher-name (conn)
   (let ((c (tls-cipher conn)))
@@ -169,9 +185,9 @@
   ;; handshake at all (the elliptic_curves extension also constrains the cert
   ;; curve) — and, having advertised them, we must be able to do the key exchange
   ;; over them, because the choice is the server's: see TLS12-ECDHE-CLIENT-SHARE.
-  ;; Under TLS 1.3 the sole key_share is still x25519, and HelloRetryRequest is
-  ;; not implemented, so a 1.3 server that will not do x25519 is not handled.
-  ;; None has turned up; if one does, that is the gap to close.
+  ;; Under TLS 1.3 the first key_share is x25519; a server that wants P-256 or P-384
+  ;; instead answers with a HelloRetryRequest, and the second ClientHello carries a
+  ;; share on that curve (alice.btc.calendar.opentimestamps.org takes only P-384).
   (build-extension +ext-supported-groups+ (bv 0 6 0 #x1d 0 #x17 0 #x18)))
 
 (defun ext-signature-algorithms ()
@@ -181,13 +197,39 @@
                        #x08 #x04 #x08 #x05 #x08 #x06   ; rsa_pss_rsae sha256/384/512
                        #x04 #x01 #x05 #x01 #x06 #x01)))  ; rsa_pkcs1 sha256/384/512
 
-(defun ext-key-share (public-key)
-  (let ((data (make-array 38 :element-type '(unsigned-byte 8))))
-    (setf (aref data 0) 0 (aref data 1) 36   ; client_shares length = 36
-          (aref data 2) 0 (aref data 3) 29   ; group x25519
-          (aref data 4) 0 (aref data 5) 32)  ; key length
+(defun ext-key-share (public-key &optional (group +group-x25519+))
+  (let* ((n (length public-key))
+         (data (make-array (+ 6 n) :element-type '(unsigned-byte 8))))
+    (setf (aref data 0) (ldb (byte 8 8) (+ 4 n)) (aref data 1) (ldb (byte 8 0) (+ 4 n))
+          (aref data 2) (ldb (byte 8 8) group) (aref data 3) (ldb (byte 8 0) group)
+          (aref data 4) (ldb (byte 8 8) n) (aref data 5) (ldb (byte 8 0) n))
     (replace data public-key :start1 6)
     (build-extension +ext-key-share+ data)))
+
+(defun ext-cookie (cookie)
+  (let ((data (make-array (+ 2 (length cookie)) :element-type '(unsigned-byte 8))))
+    (setf (aref data 0) (ldb (byte 8 8) (length cookie)) (aref data 1) (ldb (byte 8 0) (length cookie)))
+    (replace data cookie :start1 2)
+    (build-extension +ext-cookie+ data)))
+
+(defun group-curve (group)
+  (cond ((= group +group-secp256r1+) *p256*)
+        ((= group +group-secp384r1+) *p384*)))
+
+(defun shared-secret (conn)
+  "The TLS 1.3 (EC)DHE shared secret with the server's key_share.  On a NIST curve
+the server's point is checked on the curve first (an off-curve point would leak our
+scalar), and the secret is its X coordinate at the field length (RFC 8446 §7.4.2)."
+  (let ((curve (group-curve (tls-share-group conn))))
+    (if (null curve)
+        (x25519 (tls-client-private-key conn) (tls-server-public-key conn))
+        (let ((point (ec-decode-point curve (tls-server-public-key conn))))
+          (unless (and point (not (ec-infinity-p point)) (ec-on-curve-p curve point))
+            (error 'tls-error :message "ServerHello key_share: point not on the curve"))
+          (let ((shared (ec-scalar-mult curve (tls-client-private-key conn) point)))
+            (when (ec-infinity-p shared)
+              (error 'tls-error :message "ECDHE shared secret is the point at infinity"))
+            (i2osp (car shared) (ec-field-len curve)))))))
 
 (defun ext-server-name (hostname)
   (let* ((name-len (length hostname))
@@ -220,13 +262,21 @@
 
 ;;; ---- ClientHello -----------------------------------------------------------
 
-(defun build-client-hello (conn hostname alpn-protocols)
-  (let* ((client-random (secure-random-bytes 32))
-         (private-key (secure-random-bytes 32))
-         (public-key (x25519-public-key private-key)))
+(defun build-client-hello (conn hostname alpn-protocols &key retry)
+  "The ClientHello.  With RETRY, the second one after a HelloRetryRequest: the same
+random and session id, a key share on the group the server asked for, its cookie."
+  (let* ((client-random (if retry (tls-client-random conn) (secure-random-bytes 32)))
+         (curve (and retry (group-curve (tls-hrr-group conn))))
+         (private-key nil) (public-key nil))
+    (if curve
+        (multiple-value-bind (d q) (ec-generate-key curve)
+          (setf private-key d public-key (ec-encode-point curve q)))
+        (setf private-key (secure-random-bytes 32)
+              public-key (x25519-public-key private-key)))
     (setf (tls-client-random conn) client-random
           (tls-client-private-key conn) private-key
-          (tls-client-public-key conn) public-key)
+          (tls-client-public-key conn) public-key
+          (tls-share-group conn) (if retry (tls-hrr-group conn) +group-x25519+))
     (let* ((extensions
              (concatenate 'vector
                           (if hostname (ext-server-name hostname) #())
@@ -239,9 +289,11 @@
                           (ext-signature-algorithms)
                           (ext-supported-versions)
                           (ext-psk-key-exchange-modes)
-                          (ext-key-share public-key)))
+                          (ext-key-share public-key (tls-share-group conn))
+                          (if (and retry (tls-hrr-cookie conn)) (ext-cookie (tls-hrr-cookie conn)) #())))
            (ext-len (length extensions))
-           (session-id (secure-random-bytes 32))
+           (session-id (if retry (tls-session-id conn)
+                           (setf (tls-session-id conn) (secure-random-bytes 32))))
            (body (make-array (+ 2 32 1 32 2 14 2 2 ext-len)
                              :element-type '(unsigned-byte 8)))
            (pos 0))
@@ -264,9 +316,12 @@
 ;;; ---- ServerHello -----------------------------------------------------------
 
 (defun parse-server-hello (conn data)
+  "Read a ServerHello into CONN.  Returns :HRR if it is a HelloRetryRequest (its group
+in HRR-GROUP, its cookie in HRR-COOKIE), else T."
   (when (< (length data) 38)
     (error 'tls-error :message "ServerHello too short"))
-  (let ((pos 2))                                  ; skip legacy_version
+  (let ((pos 2)                                   ; skip legacy_version
+        (hrr (equalp (subseq data 2 34) +hrr-random+)))
     (setf (tls-server-random conn) (subseq data pos (+ pos 32)))
     (incf pos 32)
     (incf pos (1+ (aref data pos)))               ; skip session id echo
@@ -292,20 +347,35 @@
                 (ext-data-len (bytes-u16 data (+ pos 2))))
             (incf pos 4)
             (cond
+              ((and (= ext-type +ext-key-share+) hrr)
+               ;; a HelloRetryRequest's key_share is just the group it wants
+               (setf (tls-hrr-group conn) (bytes-u16 data pos)))
+              ((= ext-type +ext-cookie+)
+               (setf (tls-hrr-cookie conn) (subseq data (+ pos 2) (+ pos 2 (bytes-u16 data pos)))))
               ((= ext-type +ext-key-share+)
                (let ((group (bytes-u16 data pos))
                      (key-len (bytes-u16 data (+ pos 2))))
-                 (when (and (= group +group-x25519+) (= key-len 32))
-                   (setf (tls-server-public-key conn) (subseq data (+ pos 4) (+ pos 4 32))))))
+                 (when (and (= group (tls-share-group conn))
+                            (<= (+ pos 4 key-len) (+ pos ext-data-len)))
+                   (setf (tls-server-public-key conn) (subseq data (+ pos 4) (+ pos 4 key-len))))))
               ((= ext-type +ext-supported-versions+)
                (setf (tls-version conn) (bytes-u16 data pos)))
               ((= ext-type +ext-extended-master-secret+)
                (setf (tls-t12-ems conn) t)))
             (incf pos ext-data-len)))))
-    (when (= (tls-version conn) +version-13+)
-      (unless (tls-server-public-key conn)
-        (error 'tls-error :message "ServerHello without an x25519 key_share")))
-    t))
+    (cond (hrr
+           (unless (= (tls-version conn) +version-13+)
+             (error 'tls-error :message "HelloRetryRequest outside TLS 1.3"))
+           (unless (and (tls-hrr-group conn) (group-curve (tls-hrr-group conn)))
+             (error 'tls-error :message
+                    (format nil "HelloRetryRequest for group ~a, which we did not offer"
+                            (tls-hrr-group conn))))
+           :hrr)
+          (t
+           (when (= (tls-version conn) +version-13+)
+             (unless (tls-server-public-key conn)
+               (error 'tls-error :message "ServerHello without a key_share for our group")))
+           t))))
 
 ;;; ---- key schedule ----------------------------------------------------------
 
@@ -325,7 +395,7 @@
   "Derive handshake traffic secrets/keys after ServerHello (RFC 8446 §7.1)."
   (let* ((which (conn-hash conn))
          (hash-len (hash-length which))
-         (shared (x25519 (tls-client-private-key conn) (tls-server-public-key conn)))
+         (shared (shared-secret conn))
          (zero (make-array hash-len :element-type '(unsigned-byte 8) :initial-element 0))
          (empty-hash (digest-hash which #()))
          (early-secret (hkdf-extract zero zero which))
@@ -611,19 +681,10 @@ with the leaf certificate's public key. Raises on failure."
                     (map 'string #'code-char (subseq hs-msg (+ pos 7) (+ pos 7 proto-len))))))
           (incf pos (+ 4 ext-data-len)))))))
 
-(defun handshake (conn hostname alpn-protocols)
-  "Run the TLS 1.3 client handshake. Returns CONN or signals a TLS-ERROR."
-  (let ((transport (tls-transport conn))
-        (recv-buffer #()))
-    ;; 1. ClientHello
-    (let ((ch (build-client-hello conn hostname alpn-protocols)))
-      (add-to-transcript conn ch)
-      (unless (transport-send transport (make-record +content-handshake+ ch))
-        (error 'tls-error :message "failed to send ClientHello")))
-    ;; 2. ServerHello
-    (let ((data (transport-recv transport)))
-      (unless data (error 'tls-error :message "no response to ClientHello"))
-      (setf recv-buffer data))
+(defun read-server-hello (conn transport recv-buffer)
+  "Read the next ServerHello into CONN (skipping a change_cipher_spec record) and add
+it to the transcript.  Returns (values T-or-:HRR remaining-recv-buffer)."
+  (loop
     ;; A TCP read may return only part of the ServerHello record; keep reading until
     ;; the whole record is buffered rather than treating a short read as an error.
     (multiple-value-bind (record remaining)
@@ -638,24 +699,56 @@ with the leaf certificate's public key. Raises on failure."
       (let ((ctype (aref record 0)))
         (when (= ctype +content-alert+)
           (error 'tls-alert :level (aref record 5) :description (aref record 6)))
-        (unless (= ctype +content-handshake+)
-          (error 'tls-error :message (format nil "expected handshake, got record type ~d" ctype)))
-        (let ((hs (subseq record 5)))
-          (unless (= (aref hs 0) +hs-server-hello+)
-            (error 'tls-error :message (format nil "expected ServerHello, got ~d" (aref hs 0))))
-          (let ((msg-len (bytes-u24 hs 1)))
-            (parse-server-hello conn (subseq hs 4 (+ 4 msg-len)))
-            (add-to-transcript conn (subseq hs 0 (+ 4 msg-len)))
-            ;; The rest of THIS record: a TLS 1.2 server may coalesce its whole
-            ;; flight (ServerHello, Certificate, ServerKeyExchange,
-            ;; ServerHelloDone) into one record -- AMD's KDS does.  Those
-            ;; messages were dropped here, and the TLS 1.2 path then waited for
-            ;; them until the read timed out.  Hand them on as a record of
-            ;; their own, ahead of anything read beyond this one.
-            (when (> (length hs) (+ 4 msg-len))
-              (setf recv-buffer
-                    (buffer-append (make-record +content-handshake+ (subseq hs (+ 4 msg-len)))
-                                   recv-buffer)))))))
+        (unless (= ctype +content-change-cipher-spec+)
+          (unless (= ctype +content-handshake+)
+            (error 'tls-error :message (format nil "expected handshake, got record type ~d" ctype)))
+          (let ((hs (subseq record 5)))
+            (unless (= (aref hs 0) +hs-server-hello+)
+              (error 'tls-error :message (format nil "expected ServerHello, got ~d" (aref hs 0))))
+            (let* ((msg-len (bytes-u24 hs 1))
+                   (kind (parse-server-hello conn (subseq hs 4 (+ 4 msg-len)))))
+              (add-to-transcript conn (subseq hs 0 (+ 4 msg-len)))
+              ;; The rest of THIS record: a TLS 1.2 server may coalesce its whole
+              ;; flight (ServerHello, Certificate, ServerKeyExchange,
+              ;; ServerHelloDone) into one record -- AMD's KDS does.  Those
+              ;; messages were dropped here, and the TLS 1.2 path then waited for
+              ;; them until the read timed out.  Hand them on as a record of
+              ;; their own, ahead of anything read beyond this one.
+              (when (> (length hs) (+ 4 msg-len))
+                (setf recv-buffer
+                      (buffer-append (make-record +content-handshake+ (subseq hs (+ 4 msg-len)))
+                                     recv-buffer)))
+              (return (values kind recv-buffer)))))))))
+
+(defun handshake (conn hostname alpn-protocols)
+  "Run the TLS 1.3 client handshake. Returns CONN or signals a TLS-ERROR."
+  (let ((transport (tls-transport conn))
+        (recv-buffer #()))
+    ;; 1. ClientHello
+    (let ((ch (build-client-hello conn hostname alpn-protocols)))
+      (add-to-transcript conn ch)
+      (unless (transport-send transport (make-record +content-handshake+ ch))
+        (error 'tls-error :message "failed to send ClientHello")))
+    ;; 2. ServerHello -- or a HelloRetryRequest, answered once with a second ClientHello
+    ;;    (RFC 8446 §4.1.4): the transcript then starts with a message_hash of the first.
+    (loop for attempt from 0
+          for kind = (multiple-value-bind (k rest) (read-server-hello conn transport recv-buffer)
+                       (setf recv-buffer rest) k)
+          while (eq kind :hrr)
+          do (when (plusp attempt)
+               (error 'tls-error :message "a second HelloRetryRequest"))
+             (let* ((transcript (reverse (tls-transcript conn)))   ; (CH1 HRR)
+                    (which (conn-hash conn))
+                    (ch1-hash (digest-hash which (first transcript)))
+                    (message-hash (concatenate '(vector (unsigned-byte 8))
+                                               (vector 254 0 0 (length ch1-hash)) ch1-hash)))
+               (setf (tls-transcript conn) (list (second transcript) message-hash))
+               (let ((ch2 (build-client-hello conn hostname alpn-protocols :retry t)))
+                 (add-to-transcript conn ch2)
+                 ;; no change_cipher_spec here: the one before our Finished is the one
+                 ;; middlebox compatibility allows (RFC 8446 §D.4)
+                 (unless (transport-send transport (make-record +content-handshake+ ch2))
+                   (error 'tls-error :message "failed to send the second ClientHello")))))
     ;; 3. continue on the negotiated version's path. TLS 1.3 keeps the RFC 8446
     ;;    key schedule and encrypted flight; TLS 1.2 runs its own ECDHE exchange
     ;;    (see tls12.lisp).

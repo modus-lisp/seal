@@ -130,7 +130,7 @@ Returns the number of failures."
        ;; like a passing one is how an untested path gets shipped.
        (format t "  SKIP live curves — no openssl binary to serve against~%"))
       (t
-       (let ((dir (merge-pathnames (format nil "seal-tls12-~d/" (sb-unix:unix-getpid))
+       (let ((dir (merge-pathnames (format nil "seal-tls12-~d/" (random (expt 2 32) (make-random-state t)))
                                    (uiop:temporary-directory))))
          (ensure-directories-exist dir)
          (unwind-protect

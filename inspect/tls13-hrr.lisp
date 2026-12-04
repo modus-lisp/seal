@@ -93,7 +93,7 @@ Returns the number of failures."
       ((not (openssl-available-p))
        (format t "  SKIP live groups — no openssl binary to serve against~%"))
       (t
-       (let ((dir (merge-pathnames (format nil "seal-tls13-~d/" (sb-unix:unix-getpid))
+       (let ((dir (merge-pathnames (format nil "seal-tls13-~d/" (random (expt 2 32) (make-random-state t)))
                                    (uiop:temporary-directory))))
          (ensure-directories-exist dir)
          (unwind-protect

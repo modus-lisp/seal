@@ -15,17 +15,19 @@
 (defun run-connect-timeout (&key (host "10.255.255.1") (port 443) (timeout 2))
   "Failures: 1 if connecting to HOST:PORT with TIMEOUT has not returned TIMEOUT + 6 s later."
   (format t "~%== a connect nobody answers ends at its timeout (~a:~d, ~ds) ==~%" host port timeout)
-  (let* ((outcome nil)
-         (t0 (get-internal-real-time))
+  ;; The thread RETURNS its outcome and JOIN-THREAD hands it back.  It used to SETF a
+  ;; variable of this function from the thread, which modus refuses (a thread may not
+  ;; store its own objects where another thread reads them), so there the thread died
+  ;; at the store and the check failed whatever the connect did.
+  (let* ((t0 (get-internal-real-time))
          (th (sb-thread:make-thread
               (lambda ()
-                (setf outcome
-                      (handler-case (progn (transport-close (make-socket-transport host port :timeout timeout))
-                                           :connected)
-                        (error (e) (list :error (princ-to-string e))))))
+                (handler-case (progn (transport-close (make-socket-transport host port :timeout timeout))
+                                     :connected)
+                  (error (e) (list :error (princ-to-string e)))))
               :name "seal-connect-timeout"))
-         (finished (handler-case (progn (sb-thread:join-thread th :timeout (+ timeout 6)) t)
-                     (sb-thread:join-thread-error () nil)))
+         (outcome (sb-thread:join-thread th :timeout (+ timeout 6) :default :hung))
+         (finished (not (eq outcome :hung)))
          (secs (/ (- (get-internal-real-time) t0) internal-time-units-per-second)))
     (cond ((not finished)
            (ignore-errors (sb-thread:terminate-thread th))

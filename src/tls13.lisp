@@ -898,7 +898,14 @@ VERIFY may be:
        (unless (eq (tls-cert-verify-ok conn) t)
          (error 'tls-certificate-bad-signature-error
                 :message "CertificateVerify was not established"))
-       (validate-chain certs (resolve-trust-store trust-store) host)
+       (handler-case (validate-chain certs (resolve-trust-store trust-store) host)
+         (tls-certificate-untrusted-error (e)
+           ;; Windows may trust the root without having it yet: ask it, then look again
+           (unless (and (member trust-store '(nil :system))
+                        (windows-fetch-root (car (last (build-ordered-chain certs)))))
+             (error e))
+           (forget-windows-trust-store)
+           (validate-chain certs (resolve-trust-store trust-store) host)))
        t)
       ((eq verify :hostname)
        (unless (and certs (certificate-matches-host-p (first certs) host))

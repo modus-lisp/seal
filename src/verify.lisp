@@ -151,6 +151,39 @@
       (let ((store (make-trust-store)))
         (dolist (der ders store) (trust-store-add store der))))))
 
+(defun windows-fetch-root (certificate)
+  "Have Windows build a chain for CERTIFICATE; T if it could be asked, NIL when this is not
+   modus on Windows.  A fresh Windows installs few roots: the rest come from Windows Update
+   the first time Windows itself builds a chain that needs one (automatic root update), and
+   seal reads the store, it does not build chains through it.  So a chain that stops short
+   of the store asks once, through CertGetCertificateChain, and the store is read again.
+   CERT_CHAIN_PARA here is its smallest form: cbSize 24, no usage asked for."
+  (let ((call (and (find-package "MODUS-INT") (find-symbol "W32-CALL*" "MODUS-INT"))))
+    (when (and call (fboundp call))
+      (ignore-errors (%windows-build-chain call certificate)))))
+
+(defun %windows-build-chain (call certificate)
+  (let* ((der (coerce (certificate-raw certificate) '(simple-array (unsigned-byte 8) (*))))
+         (ctx (funcall call :ptr "crypt32.dll!CertCreateCertificateContext"
+                       1 (list :bytes (copy-seq der)) (length der))))
+    (unless (zerop ctx)
+      (unwind-protect
+           (let ((para (make-array 24 :element-type '(unsigned-byte 8) :initial-element 0)))
+             (setf (aref para 0) 24)
+             (multiple-value-bind (ok err chain)
+                 (funcall call :bool "crypt32.dll!CertGetCertificateChain"
+                          0 ctx 0 0 (list :bytes para) 0 0 '(:out :ptr))
+               (declare (ignore err))
+               (when (and ok (integerp chain) (not (zerop chain)))
+                 (funcall call :raw "crypt32.dll!CertFreeCertificateChain" chain)))
+             t)
+        (funcall call :bool "crypt32.dll!CertFreeCertificateContext" ctx)))))
+
+(defun forget-windows-trust-store ()
+  "Drop the cached Windows ROOT store, so the next LOAD-SYSTEM-TRUST-STORE reads it again."
+  (when (eq (first *system-trust-store-cache*) :windows) (setf *system-trust-store-cache* nil))
+  (when (eq (first *system-trust-store-local*) :windows) (setf *system-trust-store-local* nil)))
+
 (defun %cached-store (cached path date)
   (and date cached (equal (first cached) path) (eql (second cached) date) (cddr cached)))
 

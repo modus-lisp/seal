@@ -87,6 +87,21 @@
     "/usr/local/etc/openssl/cert.pem"           ; Homebrew (Intel)
     "/opt/homebrew/etc/openssl@3/cert.pem"))
 
+(defparameter *system-ca-directories*
+  '("/apex/com.android.conscrypt/cacerts"       ; Android 14+ (the updatable Conscrypt module)
+    "/system/etc/security/cacerts")             ; Android before 14
+  "Directories of one PEM certificate per file, read when no bundle file is found:
+   Android has no bundle.")
+
+(defun read-directory-pem (dir)
+  "Every file in DIR, its text joined, or NIL when DIR has none."
+  (let ((files (ignore-errors (directory (merge-pathnames "*.*" (concatenate 'string dir "/"))))))
+    (when files
+      (with-output-to-string (out)
+        (dolist (f files)
+          (let ((text (ignore-errors (read-file-string f))))
+            (when text (write-string text out) (terpri out))))))))
+
 (defun read-file-string (path)
   (with-open-file (in path :direction :input :element-type 'character
                            :if-does-not-exist nil)
@@ -188,8 +203,9 @@
   (and date cached (equal (first cached) path) (eql (second cached) date) (cddr cached)))
 
 (defun load-system-trust-store ()
-  "Load the first available system CA bundle (cached while the file is
-   unchanged). Signals if none is found.  The parsed store is immutable, so it
+  "Load the first available system CA bundle, or else directory of certificates
+   (Android's; *SYSTEM-CA-DIRECTORIES*), cached while the file or directory is
+   unchanged. Signals if none is found.  The parsed store is immutable, so it
    is shared when the implementation lets this thread publish it (on modus,
    the main thread) and kept per computation otherwise."
   (dolist (path *system-ca-bundles*)
@@ -202,6 +218,19 @@
           (let ((store (make-trust-store-from-pem text)))
             (when date
               (let ((entry (list* path date store)))
+                (unless (ignore-errors (setf *system-trust-store-cache* entry) t)
+                  (setf *system-trust-store-local* entry))))
+            (return-from load-system-trust-store store))))))
+  (dolist (dir *system-ca-directories*)
+    (let ((date (ignore-errors (file-write-date dir))))
+      (let ((hit (or (%cached-store *system-trust-store-cache* dir date)
+                     (%cached-store *system-trust-store-local* dir date))))
+        (when hit (return-from load-system-trust-store hit)))
+      (let ((text (read-directory-pem dir)))
+        (when (and text (search "BEGIN CERTIFICATE" text))
+          (let ((store (make-trust-store-from-pem text)))
+            (when date
+              (let ((entry (list* dir date store)))
                 (unless (ignore-errors (setf *system-trust-store-cache* entry) t)
                   (setf *system-trust-store-local* entry))))
             (return-from load-system-trust-store store))))))

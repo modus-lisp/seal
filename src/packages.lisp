@@ -55,7 +55,7 @@
    ;; certificate chain verification + trust store
    #:validate-chain #:build-ordered-chain #:verify-cert-signature #:verify-signature
    #:trust-store #:trust-store-p #:make-trust-store-from-pem
-   #:load-system-trust-store #:resolve-trust-store #:pem-certificates #:base64-decode #:base64-encode
+   #:load-system-trust-store #:*system-trust-store* #:resolve-trust-store #:pem-certificates #:base64-decode #:base64-encode
    ;; distrust: keys refused even where a trust store holds them
    #:*distrusted-spki-sha256* #:spki-pin #:distrusted-certificate-p
    ;; transport

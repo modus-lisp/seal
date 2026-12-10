@@ -244,11 +244,18 @@
   (error 'tls-certificate-error
          :message "no system CA bundle found; supply :trust-store"))
 
+(defvar *system-trust-store* nil
+  "When a TRUST-STORE, what :SYSTEM means: no bundle is read or even looked at.  For a host
+   whose threads must not touch the filesystem -- the T420's bare desk, where the files are on
+   the main thread's USB disk and a TLS handshake on a relay's thread stat'ed the bundle every
+   connection (LOAD-SYSTEM-TRUST-STORE's cache is keyed on the write date), in the middle of
+   the main thread's own transfers.  Set it on that thread, from LOAD-SYSTEM-TRUST-STORE.")
+
 (defun resolve-trust-store (spec)
   "SPEC may be a TRUST-STORE, :system (default), or a pathname/string PEM file."
   (cond
     ((trust-store-p spec) spec)
-    ((or (null spec) (eq spec :system)) (load-system-trust-store))
+    ((or (null spec) (eq spec :system)) (or *system-trust-store* (load-system-trust-store)))
     ((or (stringp spec) (pathnamep spec))
      (let ((text (read-file-string spec)))
        (unless text (error 'tls-certificate-error

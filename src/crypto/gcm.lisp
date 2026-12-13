@@ -85,7 +85,8 @@ GCM's bit order.  Returns (values THI TLO), each (simple-array (unsigned-byte 64
 (defun %gcm-tables (h)
   "The multiplication tables GCM-GHASH builds from H, as a list: built once per key by
    %GCM-PREPARE-KEY rather than once per record."
-  #+modus (multiple-value-list (%gcm-make-table-32 h))
+  #+modus-limb26 (%gcm-make-table-16 h)
+  #+(and modus (not modus-limb26)) (multiple-value-list (%gcm-make-table-32 h))
   #-modus (multiple-value-list (%gcm-make-table h)))
 
 (defun gcm-ghash (h data &optional tables)
@@ -105,7 +106,8 @@ multiply-by-alpha^8 (byte shift + reduction table) per byte."
       (dotimes (i 16) (setf (aref state (+ 32 i)) (- 15 i)))
       (when (modus.runtime::%ghash-update state data (length data))
         (return-from gcm-ghash (subseq state 16 32)))))
-  #+modus (return-from gcm-ghash (%gcm-ghash-32 h data tables))
+  #+modus-limb26 (return-from gcm-ghash (%gcm-ghash-16 h data tables))
+  #+(and modus (not modus-limb26)) (return-from gcm-ghash (%gcm-ghash-32 h data tables))
   (multiple-value-bind (thi tlo) (if tables (values-list tables) (%gcm-make-table h))
     (declare (type (simple-array (unsigned-byte 64) (256)) thi tlo))
     (let ((yhi 0) (ylo 0) (rem +gcm-rem8+) (len (length data)))
@@ -231,6 +233,85 @@ multiply-by-alpha^8 (byte shift + reduction table) per byte."
                                      (aref y ,(+ k 3)) (logand ,w #xff))))
           (put 0 y3) (put 4 y2) (put 8 y1) (put 12 y0))
         y))))
+
+;;; 31-bit modus (:MODUS-LIMB26): the same GHASH on eight 16-bit limbs (A7 most significant).
+;;; The 32-bit limbs above reach 2^32, past a 31-bit fixnum, and under their (UNSIGNED-BYTE 32)
+;;; SAFETY 0 declarations the PowerPC Mac computed wrong tags for some keys -- TLS records then
+;;; failed to decrypt.  Sixteen bits keep every value a small fixnum with no declaration to trust.
+#+modus
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (when (< most-positive-fixnum (expt 2 40)) (pushnew :modus-limb26 *features*)))
+
+#+modus-limb26
+(progn
+(defun %gcm-shr1-16 (a)
+  "A (eight 16-bit limbs, A[7] most significant) times alpha, in place."
+  (let ((carry (logand (svref a 0) 1)))
+    (dotimes (i 7)
+      (setf (svref a i) (logior (ash (svref a i) -1) (ash (logand (svref a (1+ i)) 1) 15))))
+    (setf (svref a 7) (logxor (ash (svref a 7) -1) (if (= carry 1) #xe100 0)))
+    a))
+
+(defparameter +gcm-rem8-16+
+  ;; r*alpha^8 for a byte r shifted out of the bottom reaches only the top sixteen bits
+  (let ((rem (make-array 256 :initial-element 0)))
+    (dotimes (r 256 rem)
+      (let ((a (make-array 8 :initial-element 0)))
+        (setf (svref a 0) r)
+        (dotimes (i 8) (%gcm-shr1-16 a))
+        (setf (svref rem r) (svref a 7))))))
+
+(defun %gcm-make-table-16 (h)
+  "As %GCM-MAKE-TABLE, in 16-bit limbs: a list of eight 256-entry simple-vectors, T7 first."
+  (let ((ts (loop repeat 8 collect (make-array 256 :initial-element 0)))
+        (a (make-array 8 :initial-element 0)))
+    (dotimes (k 8)
+      (setf (svref a (- 7 k)) (logior (ash (aref h (* 2 k)) 8) (aref h (1+ (* 2 k))))))
+    (dotimes (k 8)
+      (let ((idx (ash 128 (- k))))
+        (loop for tab in ts for i downfrom 7 do (setf (svref tab idx) (svref a i))))
+      (%gcm-shr1-16 a))
+    (dolist (tab ts)
+      (loop for b from 1 below 256 do
+        (let ((lb (logand b (- b))))
+          (unless (= lb b)
+            (setf (svref tab b) (logxor (svref tab lb) (svref tab (logxor b lb))))))))
+    ts))
+
+(defun %gcm-ghash-16 (h data &optional tables)
+  "GCM-GHASH on 16-bit limbs.  TABLES, if given, are %GCM-MAKE-TABLE-16's."
+  (destructuring-bind (t7 t6 t5 t4 t3 t2 t1 t0) (or tables (%gcm-make-table-16 h))
+    (let ((y7 0) (y6 0) (y5 0) (y4 0) (y3 0) (y2 0) (y1 0) (y0 0)
+          (rem +gcm-rem8-16+) (len (length data)) (i 0))
+      (macrolet ((limb (k) `(logior (ash (aref data (+ i ,k)) 8) (aref data (+ i ,(1+ k)))))
+                 (byte-step (w sh)
+                   ;; acc := acc * alpha^8, then acc ^= T[byte of W at SH]
+                   `(let ((r (logand a0 #xff)) (xp (logand (ash ,w ,(- sh)) #xff)))
+                      (setf a0 (logxor (logior (ash a0 -8) (ash (logand a1 #xff) 8)) (svref t0 xp))
+                            a1 (logxor (logior (ash a1 -8) (ash (logand a2 #xff) 8)) (svref t1 xp))
+                            a2 (logxor (logior (ash a2 -8) (ash (logand a3 #xff) 8)) (svref t2 xp))
+                            a3 (logxor (logior (ash a3 -8) (ash (logand a4 #xff) 8)) (svref t3 xp))
+                            a4 (logxor (logior (ash a4 -8) (ash (logand a5 #xff) 8)) (svref t4 xp))
+                            a5 (logxor (logior (ash a5 -8) (ash (logand a6 #xff) 8)) (svref t5 xp))
+                            a6 (logxor (logior (ash a6 -8) (ash (logand a7 #xff) 8)) (svref t6 xp))
+                            a7 (logxor (ash a7 -8) (svref rem r) (svref t7 xp))))))
+        (loop
+          (when (>= i len) (return))
+          (setf y7 (logxor y7 (limb 0)) y6 (logxor y6 (limb 2)) y5 (logxor y5 (limb 4))
+                y4 (logxor y4 (limb 6)) y3 (logxor y3 (limb 8)) y2 (logxor y2 (limb 10))
+                y1 (logxor y1 (limb 12)) y0 (logxor y0 (limb 14)))
+          (let ((a7 0) (a6 0) (a5 0) (a4 0) (a3 0) (a2 0) (a1 0) (a0 0))
+            (byte-step y0 0) (byte-step y0 8) (byte-step y1 0) (byte-step y1 8)
+            (byte-step y2 0) (byte-step y2 8) (byte-step y3 0) (byte-step y3 8)
+            (byte-step y4 0) (byte-step y4 8) (byte-step y5 0) (byte-step y5 8)
+            (byte-step y6 0) (byte-step y6 8) (byte-step y7 0) (byte-step y7 8)
+            (setf y7 a7 y6 a6 y5 a5 y4 a4 y3 a3 y2 a2 y1 a1 y0 a0))
+          (setf i (+ i 16))))
+      (let ((y (make-array 16 :element-type '(unsigned-byte 8))))
+        (loop for w in (list y7 y6 y5 y4 y3 y2 y1 y0) for k from 0 by 2
+              do (setf (aref y k) (ash w -8) (aref y (1+ k)) (logand w #xff)))
+        y))))
+)
 
 (defun gcm-inc32 (counter)
   "Increment the low 32-bit counter of a 16-byte counter block, in place."

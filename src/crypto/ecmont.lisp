@@ -249,16 +249,35 @@ on 31-bit fixnums).  No multiple values: on modus a VALUES pair costs more than 
               do (let ((x (svref a i)) (y (svref b (- k i))))
                    #+modus-limb26 (setq lo (+ lo (mul26lo x y)) hi (+ hi (mul26hi x y)))
                    #-modus-limb26 (setq lo (+ lo (* x y)))))
-        ;; column k: its low halves (with the carry) here, its high halves into column k+1
-        (let ((u (+ lo c)))
-          (setf (svref out k) (logand u +ecm-mask+) c (+ hi (ash u (- +ecm-bits+)))))))
-    (let ((u c))
-      (setf (svref out (1- (* 2 n))) (logand u +ecm-mask+)))
-    ;; the high halves were carried a column late: settle every limb to BITS bits once more
-    (let ((c2 0))
-      (dotimes (k (* 2 n) out)
-        (let ((u (+ (svref out k) c2)))
-          (setf (svref out k) (logand u +ecm-mask+) c2 (ash u (- +ecm-bits+))))))))
+        ;; column k: its low halves and the carry's low bits here, its high halves and the
+        ;; rest up into column k+1.  Taking only the carry's low bits keeps U below
+        ;; (N+1)*2^bits, under 2^30 for N <= 15, so nothing goes to a bignum.
+        (let ((u (+ lo (logand c +ecm-mask+))))
+          (setf (svref out k) (logand u +ecm-mask+)
+                c (+ hi (ash c (- +ecm-bits+)) (ash u (- +ecm-bits+)))))))
+    (setf (svref out (1- (* 2 n))) c)
+    out))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+(defun %ecm-product-form (n tsyms)
+  "Straight-line code for %ECM-PRODUCT-COLUMNS of A and B (N limbs) into the variables
+TSYMS: the column sums written out, for a prime whose product is small enough to unroll."
+  (let ((as (%ecm-syms "A" n)) (bs (%ecm-syms "B" n)))
+    `(let (,@(loop for x in as for i from 0 collect `(,x (svref a ,i)))
+           ,@(loop for x in bs for i from 0 collect `(,x (svref b ,i)))
+           (c 0) (u 0))
+       (declare (ignorable u))
+       ,@(loop for k below (1- (* 2 n))
+               for pairs = (loop for i from (max 0 (- k (1- n))) to (min k (1- n))
+                                 collect (list (nth i as) (nth (- k i) bs)))
+               collect `(let ((lo #+modus-limb26 (+ ,@(loop for (x y) in pairs collect `(mul26lo ,x ,y)))
+                                  #-modus-limb26 (+ ,@(loop for (x y) in pairs collect `(* ,x ,y))))
+                              (hi #+modus-limb26 (+ ,@(loop for (x y) in pairs collect `(mul26hi ,x ,y)))
+                                  #-modus-limb26 0))
+                          (setq u (+ lo (logand c +ecm-mask+))
+                                ,(nth k tsyms) (logand u +ecm-mask+)
+                                c (+ hi (ash c (- +ecm-bits+)) (ash u (- +ecm-bits+))))))
+       (setq ,(nth (1- (* 2 n)) tsyms) c)))))
 
 (defmacro %ecm-define-sparse-mul (prime terms name)
   "NAME (A B): the Montgomery product mod PRIME = the sum of sign * 2^bit over TERMS
@@ -271,11 +290,12 @@ on 31-bit fixnums).  No multiple values: on modus a VALUES pair costs more than 
     (assert (= (logand p mask) mask))
     `(defun ,name (a b)
        ,(format nil "Montgomery a*b*R^-1 mod ~X: columns, then sparse steps (no products)." p)
-       (let ((v (make-array ,(* 2 n))))
-         (%ecm-product-columns a b ,n v)
-         (let (,@(loop for x in ts for i from 0 collect `(,x (svref v ,i)))
+       (let ,(if (<= n 10) () `((v (%ecm-product-columns a b ,n (make-array ,(* 2 n))))))
+         (let (,@(loop for x in ts for i from 0 collect `(,x ,(if (<= n 10) 0 `(svref v ,i))))
                (m 0) (c 0) (s 0) (bw 0) ,@(loop for d in ds collect `(,d 0)))
            (declare (ignorable s))
+           ;; up to 10 limbs (P-256) the product is written out; P-384's 225 products are not
+           ,@(when (<= n 10) (list (%ecm-product-form n ts)))
            ,@(loop for i below n
                    append `(;; settle limb i, then m is it, and the -1 term takes it to zero
                             (setq c (ash ,(nth i ts) ,(- bits)) m (logand ,(nth i ts) ,mask)

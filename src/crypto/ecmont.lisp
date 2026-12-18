@@ -371,6 +371,30 @@ on 31-bit fixnums).  No multiple values: on modus a VALUES pair costs more than 
                       (z3 (ecm-mul f z1 h)))
                  (vector x3 y3 z3))))))))
 
+(defun ecm-add-jacobian (f q1 q2)
+  "EFD add-2007-bl: Q1 + Q2, both Jacobian (no inversion, 11M + 5S)."
+  (let ((z1 (svref q1 2)) (z2 (svref q2 2)))
+    (cond
+      ((ecm-zero-p z1) q2)
+      ((ecm-zero-p z2) q1)
+      (t (let* ((z1z1 (ecm-mul f z1 z1)) (z2z2 (ecm-mul f z2 z2))
+                (u1 (ecm-mul f (svref q1 0) z2z2)) (u2 (ecm-mul f (svref q2 0) z1z1))
+                (s1 (ecm-mul f (svref q1 1) (ecm-mul f z2 z2z2)))
+                (s2 (ecm-mul f (svref q2 1) (ecm-mul f z1 z1z1)))
+                (h (ecm-sub f u2 u1)) (sd (ecm-sub f s2 s1)))
+           (if (ecm-zero-p h)
+               (if (ecm-zero-p sd)
+                   (ecm-double f q1)
+                   (vector (ecm-one f) (ecm-one f) (make-array (ecm-n f) :initial-element 0)))
+               (let* ((h2 (ecm-add f h h)) (i (ecm-mul f h2 h2)) (j (ecm-mul f h i))
+                      (r (ecm-add f sd sd)) (v (ecm-mul f u1 i))
+                      (x3 (ecm-sub f (ecm-sub f (ecm-mul f r r) j) (ecm-add f v v)))
+                      (s1j (ecm-mul f s1 j))
+                      (y3 (ecm-sub f (ecm-mul f r (ecm-sub f v x3)) (ecm-add f s1j s1j)))
+                      (zs (ecm-add f z1 z2))
+                      (z3 (ecm-mul f (ecm-sub f (ecm-sub f (ecm-mul f zs zs) z1z1) z2z2) h)))
+                 (vector x3 y3 z3))))))))
+
 (defun ecm-to-affine (f q)
   "Back to an affine (cons x y) of plain integers, or :INFINITY."
   (let ((z (svref q 2)))
@@ -420,60 +444,128 @@ on 31-bit fixnums).  No multiple values: on modus a VALUES pair costs more than 
   (when (and reg (fboundp reg)) (funcall reg '*ecm-g-tables*)))
 
 (defun %ec-wnaf (k w)
-  "K's width-W NAF digits, least significant first, as a simple-vector."
-  (let ((digits (make-array (1+ (integer-length k)) :initial-element 0))
-        (half (ash 1 (1- w))) (full (ash 1 w)) (i 0))
-    (loop while (plusp k)
-          do (when (oddp k)
-               (let ((d (logand k (1- full))))
-                 (when (>= d half) (decf d full))
-                 (setf (svref digits i) d k (- k d))))
-             (setf k (ash k -1) i (1+ i)))
-    digits))
+  "K's width-W NAF digits, least significant first, as a simple-vector.  K is taken apart
+into a bit array once (LDB in 24-bit pieces), so the loop shifts no bignum: a positive
+digit clears its window's bits, a negative one clears them and carries 1 up past it."
+  (let* ((len (+ 2 (integer-length k)))
+         (bits (make-array (+ len w) :element-type 'bit :initial-element 0))
+         (digits (make-array (1+ (integer-length k)) :initial-element 0))
+         (half (ash 1 (1- w))) (full (ash 1 w)))
+    (loop for pos from 0 below len by 24
+          do (let ((piece (ldb (byte 24 pos) k)))
+               (dotimes (b 24)
+                 (when (< (+ pos b) len) (setf (sbit bits (+ pos b)) (ldb (byte 1 b) piece))))))
+    (dotimes (i (length digits) digits)
+      (when (= 1 (sbit bits i))
+        (let ((d 0))
+          (dotimes (b w) (setf d (logior d (ash (sbit bits (+ i b)) b))))
+          (dotimes (b w) (setf (sbit bits (+ i b)) 0))
+          (when (>= d half)
+            (decf d full)
+            ;; k - d = k + |d|: the window (now 0) took d, so add 2^w at i+w
+            (loop for c from (+ i w) below (length bits)
+                  do (if (= 1 (sbit bits c))
+                         (setf (sbit bits c) 0)
+                         (progn (setf (sbit bits c) 1) (return)))))
+          (setf (svref digits i) d))))))
+
+(defun %ecm-inv (f a)
+  "A^-1 in Montgomery form (A in Montgomery form, not zero): one bignum inversion."
+  (ecm-to f (mod-inverse (ecm-from f a) (ecm-p f))))
 
 (defun %ecm-odd-multiples (f curve pt w)
   "PT, 3PT, .. (2^(W-1)-1)PT as a vector of (x y -y) in Montgomery limbs, or NIL if one is the
-point at infinity (not for a point of prime order)."
+point at infinity (not for a point of prime order).  Two inversions: 2PT is made affine so
+the others can be mixed adds from it, and the others stay Jacobian until one batched
+inversion (Montgomery's trick) takes all their Z together."
+  (declare (ignore curve))
   (let* ((n (ash 1 (- w 2))) (out (make-array n))
+         (zero (make-array (ecm-n f) :initial-element 0))
          (x (ecm-to f (car pt))) (y (ecm-to f (cdr pt)))
-         (two (ecm-to-affine f (ecm-double f (vector x y (ecm-one f))))))
-    (declare (ignore curve))
-    (unless (consp two) (return-from %ecm-odd-multiples nil))
-    (let ((x2 (ecm-to f (car two))) (y2 (ecm-to f (cdr two)))
-          (zero (make-array (ecm-n f) :initial-element 0))
-          (cur (vector x y (ecm-one f))))
-      (dotimes (i n out)
-        (let ((aff (if (zerop i) (cons (car pt) (cdr pt)) (ecm-to-affine f cur))))
-          (unless (consp aff) (return-from %ecm-odd-multiples nil))
-          (let ((ax (ecm-to f (car aff))) (ay (ecm-to f (cdr aff))))
-            (setf (svref out i) (list ax ay (ecm-sub f zero ay)))
-            (setf cur (ecm-add-affine f (vector ax ay (ecm-one f)) x2 y2))))))))
+         (two (ecm-double f (vector x y (ecm-one f)))))
+    (when (ecm-zero-p (svref two 2)) (return-from %ecm-odd-multiples nil))
+    (setf (svref out 0) (list x y (ecm-sub f zero y)))
+    (when (> n 1)
+      (let* ((zi (%ecm-inv f (svref two 2))) (zi2 (ecm-mul f zi zi))
+             (x2 (ecm-mul f (svref two 0) zi2)) (y2 (ecm-mul f (svref two 1) (ecm-mul f zi2 zi)))
+             (jac (make-array n)) (pre (make-array n)) (cur (vector x y (ecm-one f))))
+        ;; 3PT, 5PT, ... in Jacobian; PRE[i] the product of their Z up to i
+        (loop for i from 1 below n
+              do (setf cur (ecm-add-affine f cur x2 y2) (svref jac i) cur)
+                 (when (ecm-zero-p (svref cur 2)) (return-from %ecm-odd-multiples nil))
+                 (setf (svref pre i) (if (= i 1) (svref cur 2) (ecm-mul f (svref pre (1- i)) (svref cur 2)))))
+        (let ((inv (%ecm-inv f (svref pre (1- n)))))
+          (loop for i from (1- n) downto 1
+                do (let* ((q (svref jac i))
+                          (zi (if (= i 1) inv (ecm-mul f inv (svref pre (1- i)))))
+                          (zi2 (ecm-mul f zi zi))
+                          (ax (ecm-mul f (svref q 0) zi2))
+                          (ay (ecm-mul f (svref q 1) (ecm-mul f zi2 zi))))
+                     (setf (svref out i) (list ax ay (ecm-sub f zero ay)))
+                     (when (> i 1) (setf inv (ecm-mul f inv (svref q 2)))))))))
+    out))
 
-(defun ec-double-scalar-mult-fast (curve k1 pt1 k2 pt2)
-  "K1*PT1 + K2*PT2 on fixnum limbs.  PT1 the generator: the width-5 table of its odd
-multiples is kept per curve; PT2's (width 4) is made here.  Falls back to Shamir's trick
-for any other first point, or where a table meets the point at infinity."
+(defun %ecm-odd-multiples-jacobian (f pt w)
+  "PT, 3PT, .. (2^(W-1)-1)PT as a vector of (P . -P), Jacobian points in Montgomery limbs, or
+NIL if one is the point at infinity.  No inversion: for a point used once (verification's Q)
+full Jacobian adds later cost less than making the table affine."
+  (let* ((n (ash 1 (- w 2))) (out (make-array n))
+         (zero (make-array (ecm-n f) :initial-element 0))
+         (cur (vector (ecm-to f (car pt)) (ecm-to f (cdr pt)) (ecm-one f)))
+         (two (ecm-double f cur)))
+    (dotimes (i n out)
+      (when (ecm-zero-p (svref cur 2)) (return-from %ecm-odd-multiples-jacobian nil))
+      (setf (svref out i)
+            (cons cur (vector (svref cur 0) (ecm-sub f zero (svref cur 1)) (svref cur 2))))
+      (when (< (1+ i) n) (setf cur (ecm-add-jacobian f cur two))))))
+
+(defun %ec-dsm-jacobian (curve k1 pt1 k2 pt2)
+  "K1*PT1 + K2*PT2 as (values field Jacobian-point) when PT1 is the generator, else NIL."
   (let* ((f (%ecm-field-for (ec-p curve)))
          (g-p (and (eql (car pt1) (ec-gx curve)) (eql (cdr pt1) (ec-gy curve))))
          (tg (and g-p (or (cdr (assoc (ec-p curve) *ecm-g-tables*))
                           (let ((tab (%ecm-odd-multiples f curve pt1 5)))
                             (when tab (push (cons (ec-p curve) tab) *ecm-g-tables*))
                             tab))))
-         (tq (and tg (%ecm-odd-multiples f curve pt2 4))))
-    (if (not tq)
-        (%ec-double-scalar-mult-shamir curve k1 pt1 k2 pt2)
-        (let* ((d1 (%ec-wnaf k1 5)) (d2 (%ec-wnaf k2 4))
-               (acc (vector (ecm-one f) (ecm-one f) (make-array (ecm-n f) :initial-element 0))))
-          (flet ((add (digit table)
-                   (let ((e (svref table (ash (abs digit) -1))))
-                     (setf acc (ecm-add-affine f acc (first e) (if (plusp digit) (second e) (third e)))))))
-            (loop for i from (1- (max (length d1) (length d2))) downto 0
-                  do (setf acc (ecm-double f acc))
-                     (let ((a (if (< i (length d1)) (svref d1 i) 0))
-                           (b (if (< i (length d2)) (svref d2 i) 0)))
-                       (unless (zerop a) (add a tg))
-                       (unless (zerop b) (add b tq)))))
-          (ecm-to-affine f acc)))))
+         (tq (and tg (%ecm-odd-multiples-jacobian f pt2 4))))
+    (when tq
+      (let* ((d1 (%ec-wnaf k1 5)) (d2 (%ec-wnaf k2 4))
+             (acc (vector (ecm-one f) (ecm-one f) (make-array (ecm-n f) :initial-element 0))))
+        (flet ((add (digit table)
+                 (let ((e (svref table (ash (abs digit) -1))))
+                   (setf acc (if (eq table tq)
+                                 (ecm-add-jacobian f acc (if (plusp digit) (car e) (cdr e)))
+                                 (ecm-add-affine f acc (first e) (if (plusp digit) (second e) (third e))))))))
+          (loop for i from (1- (max (length d1) (length d2))) downto 0
+                do (setf acc (ecm-double f acc))
+                   (let ((a (if (< i (length d1)) (svref d1 i) 0))
+                         (b (if (< i (length d2)) (svref d2 i) 0)))
+                     (unless (zerop a) (add a tg))
+                     (unless (zerop b) (add b tq)))))
+        (values f acc)))))
+
+(defun ec-double-scalar-mult-fast (curve k1 pt1 k2 pt2)
+  "K1*PT1 + K2*PT2 on fixnum limbs.  PT1 the generator: the width-5 table of its odd
+multiples (affine) is kept per curve; PT2's (width 4, Jacobian) is made here.  Falls back to Shamir's trick
+for any other first point, or where a table meets the point at infinity."
+  (multiple-value-bind (f acc) (%ec-dsm-jacobian curve k1 pt1 k2 pt2)
+    (if f
+        (ecm-to-affine f acc)
+        (%ec-double-scalar-mult-shamir curve k1 pt1 k2 pt2))))
+
+(defun ec-double-scalar-mult-x-matches (curve k1 pt1 k2 pt2 r)
+  "Is K1*PT1 + K2*PT2 a finite point whose x, taken mod the order n, is R (0 < R < n)?
+ECDSA verification's last step, without the inversion: X/Z^2 = x for x = R or R + n
+\(the x below p that are R mod n), so compare X with x*Z^2 in the field."
+  (multiple-value-bind (f acc) (%ec-dsm-jacobian curve k1 pt1 k2 pt2)
+    (if (not f)
+        (let ((pt (%ec-double-scalar-mult-shamir curve k1 pt1 k2 pt2)))
+          (and (not (ec-infinity-p pt)) (= (mod (car pt) (ec-n curve)) r)))
+        (let ((z (svref acc 2)))
+          (and (not (ecm-zero-p z))
+               (let ((zz (ecm-mul f z z)) (xx (ecm-from f (svref acc 0))))
+                 (flet ((try (x) (and (< x (ecm-p f)) (= xx (ecm-from f (ecm-mul f (ecm-to f x) zz))))))
+                   (or (try r) (try (+ r (ec-n curve)))))))))))
 
 (defun ec-scalar-mult-fast (curve k pt)
   "EC-SCALAR-MULT on fixnum limbs: the same left-to-right double-and-add and mixed adds, one

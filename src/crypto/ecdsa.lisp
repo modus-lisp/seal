@@ -174,14 +174,12 @@ PUBLIC-POINT is (cons x y). HASH is the raw digest byte vector."
            (w (mod-inverse s n))
            (u1 (mod (* e w) n))
            (u2 (mod (* r w) n))
-           (point (funcall (if *ec-fast-p*
-                               'ec-double-scalar-mult-fast
-                               'ec-double-scalar-mult)
-                           curve
-                           u1 (cons (ec-gx curve) (ec-gy curve))
-                           u2 public-point)))
-      (and (not (ec-infinity-p point))
-           (= (mod (car point) n) r)))))
+           (g (cons (ec-gx curve) (ec-gy curve))))
+      (if *ec-fast-p*
+          (funcall 'ec-double-scalar-mult-x-matches curve u1 g u2 public-point r)
+          (let ((point (ec-double-scalar-mult curve u1 g u2 public-point)))
+            (and (not (ec-infinity-p point))
+                 (= (mod (car point) n) r)))))))
 
 (defun ec-decode-point (curve bytes)
   "Decode an uncompressed SEC1 point (0x04 || X || Y). Returns (cons x y) or NIL."

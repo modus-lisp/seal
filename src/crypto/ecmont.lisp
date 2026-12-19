@@ -327,8 +327,13 @@ TSYMS: the column sums written out, for a prime whose product is small enough to
 (setf (second (assoc (- (expt 2 256) (expt 2 224) (- (expt 2 192)) (- (expt 2 96)) 1) *ecm-prime-ops*)) '%ecm-mul-p256
       (second (assoc (- (expt 2 384) (expt 2 128) (expt 2 96) (- (expt 2 32)) 1) *ecm-prime-ops*)) '%ecm-mul-p384)
 
+(defvar *work-hook* nil
+  "NIL, or a function ECM-MUL calls each time: for a machine that must tend something (a radio's
+UART) through a signature check of seconds.")
+
 (defun ecm-mul (f a b)
   "Montgomery product a*b*R^-1 mod p, fully reduced."
+  (when *work-hook* (funcall *work-hook*))
   (let ((fn (ecm-mulf f))) (if fn (funcall fn a b) (%ecm-mul-generic f a b))))
 (defun ecm-add (f a b)
   (let ((fn (ecm-addf f))) (if fn (funcall fn a b) (%ecm-add-generic f a b))))

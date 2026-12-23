@@ -2,6 +2,12 @@
 
 (in-package #:seal)
 
+;;; :MODUS-LIMB26 picks the GHASH below; it has to be set before the first #+MODUS-LIMB26 in this
+;;; file is read (%GCM-TABLES and GCM-GHASH dispatch on it), not where the 16-bit code starts.
+#+modus
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (when (< most-positive-fixnum (expt 2 40)) (pushnew :modus-limb26 *features*)))
+
 (defun gcm-shift-right (block)
   "Shift a 128-bit block right by one bit, in place."
   (let ((carry 0))
@@ -238,10 +244,6 @@ multiply-by-alpha^8 (byte shift + reduction table) per byte."
 ;;; The 32-bit limbs above reach 2^32, past a 31-bit fixnum, and under their (UNSIGNED-BYTE 32)
 ;;; SAFETY 0 declarations the PowerPC Mac computed wrong tags for some keys -- TLS records then
 ;;; failed to decrypt.  Sixteen bits keep every value a small fixnum with no declaration to trust.
-#+modus
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (when (< most-positive-fixnum (expt 2 40)) (pushnew :modus-limb26 *features*)))
-
 #+modus-limb26
 (progn
 (defun %gcm-shr1-16 (a)
